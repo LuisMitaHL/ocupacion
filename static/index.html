@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Métricas vivas</title>
+  <style>
+    :root{--card-bg:#fff;--card-border:#ddd}
+    body { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial; padding:18px; background:#f7f8fb; }
+    header { display:flex; gap:12px; align-items:center; margin-bottom:14px }
+    .controls { margin-left:auto; }
+    .grid { display:flex; flex-wrap:wrap; gap:14px; }
+    .card { background:var(--card-bg); border:1px solid var(--card-border); border-radius:10px; padding:12px; box-shadow:0 1px 3px rgba(0,0,0,0.04); width:700px; }
+    .metric-title { font-weight:600; margin-bottom:8px }
+    .meta { font-size:13px; color:#444 }
+    .small { font-size:13px; color:#666 }
+    canvas { display:block; }
+    /* fixed canvas size to avoid responsive resizing */
+    .chart { width:640px; height:240px; }
+    .btn { padding:6px 10px; border-radius:6px; border:1px solid #ccc; background:#fff; cursor:pointer }
+    .row { display:flex; gap:10px; align-items:center }
+    pre { margin:0; display:inline-block; background:#f2f5fb; padding:6px 8px; border-radius:6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 style="margin:0">Ocupación</h1>
+  </header>
+
+  <div style="margin-top:10px;" class="row small">
+    <div>Intervalo: <strong>3s</strong></div>
+    <div id="status" style="margin-left:18px">Status: <em>idle</em></div>
+  </div>
+
+  <section id="last" style="margin-top:12px" class="card small">
+    <div>El JSON crudo: <pre id="last-json">(none)</pre></div>
+  </section>
+
+  <main id="container" style="margin-top:14px" class="grid"></main>
+
+  <script>
+    // CONFIG
+    const POLL_INTERVAL_MS = 3000;
+
+    // State
+    let startTs = null;
+    const metricSeries = {}; // map metricPath -> {times:[], values:[], el: {card, canvas, count}}
+    const nonNumericLatest = {}; // map metricPath -> latest value (string etc)
+    let pollTimer = null;
+
+    const container = document.getElementById('container');
+    const lastJsonEl = document.getElementById('last-json');
+    const statusEl = document.getElementById('status');
+
+
+    // utilities
+    function sanitizeId(s){ return s.replace(/[^a-zA-Z0-9_\-]/g,'_'); }
+
+    function flatten(obj, prefix=''){
+      const out = {};
+      for (const k in obj){
+        const v = obj[k];
+        const path = prefix ? (prefix + '.' + k) : k;
+        if (v !== null && typeof v === 'object' && !Array.isArray(v)){
+          Object.assign(out, flatten(v, path));
+        } else {
+          out[path] = v;
+        }
+      }
+      return out;
+    }
+
+    // create UI card for numeric metric
+    function ensureNumericMetric(path){
+      if (metricSeries[path]) return metricSeries[path];
+      // create card
+      const card = document.createElement('section');
+      card.className = 'card';
+
+      const title = document.createElement('div');
+      title.className = 'metric-title';
+      title.textContent = path;
+
+      const canvas = document.createElement('canvas');
+      const cw = 640, ch = 240;
+      canvas.width = cw; canvas.height = ch; canvas.className = 'chart';
+      canvas.id = 'canvas_' + sanitizeId(path);
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.innerHTML = 'Points: <span class="count">0</span>';
+
+      card.appendChild(title);
+      card.appendChild(canvas);
+      card.appendChild(meta);
+
+      container.appendChild(card);
+
+      const s = { times: [], values: [], el: {card, canvas, countEl: meta.querySelector('.count')} };
+      metricSeries[path] = s;
+      return s;
+    }
+
+    // create UI for non-numeric (text) value
+    function ensureNonNumeric(path){
+      if (nonNumericLatest[path]) return nonNumericLatest[path];
+      const card = document.createElement('section');
+      card.className = 'card';
+      card.style.width = '340px';
+
+      const title = document.createElement('div');
+      title.className = 'metric-title';
+      title.textContent = path;
+
+      const val = document.createElement('div');
+      val.className = 'meta';
+      val.textContent = '(none)';
+
+      card.appendChild(title);
+      card.appendChild(val);
+      container.appendChild(card);
+
+      nonNumericLatest[path] = { el: val, value: null };
+      return nonNumericLatest[path];
+    }
+
+    // drawing
+    const palette = [ '#1f77b4','#ff7f0e','#2ca02c','#d62728','#9467bd','#8c564b','#e377c2','#7f7f7f','#bcbd22','#17becf' ];
+    function colorFor(path){
+      let h = 0; for (let i=0;i<path.length;i++) h = (h*31 + path.charCodeAt(i))|0;
+      return palette[Math.abs(h) % palette.length];
+    }
+
+    function clearCanvas(ctx, canvas){ ctx.clearRect(0,0,canvas.width,canvas.height); }
+
+    function drawMetric(s, path){
+      const canvas = s.el.canvas;
+      const ctx = canvas.getContext('2d');
+      const values = s.values;
+      const times = s.times;
+      clearCanvas(ctx, canvas);
+
+      // background
+      ctx.fillStyle = '#fff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+
+      if (values.length === 0){
+        ctx.fillStyle = '#666'; ctx.textAlign='center'; ctx.fillText('no data yet', canvas.width/2, canvas.height/2); return;
+      }
+
+      const padding = {left:48, right:12, top:18, bottom:26};
+      // compute min/max ignoring NaN
+      let minY = Infinity, maxY = -Infinity;
+      for (const v of values) if (!isNaN(v)) { if (v<minY) minY=v; if (v>maxY) maxY=v; }
+      if (minY===Infinity){ ctx.fillStyle='#666'; ctx.fillText('no numeric points', canvas.width/2, canvas.height/2); return; }
+      if (minY === maxY){ minY -= 1; maxY += 1; }
+      const padY = (maxY - minY) * 0.12; minY -= padY; maxY += padY;
+
+      // grid + y labels
+      ctx.font = '12px system-ui'; ctx.fillStyle = '#333'; ctx.textAlign='right';
+      const yTicks = 4;
+      ctx.strokeStyle = '#eee';
+      for (let i=0;i<=yTicks;i++){
+        const y = padding.top + i * ((canvas.height - padding.top - padding.bottom)/yTicks);
+        ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(canvas.width - padding.right, y); ctx.stroke();
+        const val = (maxY - i * ((maxY - minY)/yTicks));
+        ctx.fillText( Number(val).toFixed(2), padding.left - 8, y + 4 );
+      }
+
+      // x labels
+      ctx.textAlign='center'; ctx.fillStyle='#333';
+      ctx.fillText('0s', padding.left, canvas.height - padding.bottom + 18);
+      ctx.fillText( times[times.length-1].toFixed(0) + 's', canvas.width - padding.right, canvas.height - padding.bottom + 18);
+
+      // draw line
+      ctx.beginPath();
+      for (let i=0;i<values.length;i++){
+        const v = values[i];
+        const t = times[i];
+        const x = padding.left + ((t - 0) / (times[times.length-1] - 0 || 1)) * (canvas.width - padding.left - padding.right);
+        const y = padding.top + ((maxY - v) / (maxY - minY)) * (canvas.height - padding.top - padding.bottom);
+        if (i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+      }
+      ctx.strokeStyle = colorFor(path); ctx.lineWidth = 2; ctx.stroke();
+
+      // points
+      ctx.fillStyle = colorFor(path);
+      for (let i=0;i<values.length;i++){
+        const v = values[i];
+        const t = times[i];
+        const x = padding.left + ((t - 0) / (times[times.length-1] - 0 || 1)) * (canvas.width - padding.left - padding.right);
+        const y = padding.top + ((maxY - v) / (maxY - minY)) * (canvas.height - padding.top - padding.bottom);
+        ctx.beginPath(); ctx.arc(x,y,3,0,Math.PI*2); ctx.fill();
+      }
+
+      // update count
+      s.el.countEl.textContent = values.length;
+    }
+
+    function renderAll(){
+      for (const path in metricSeries) drawMetric(metricSeries[path], path);
+    }
+
+    async function fetchAndAppend(){
+      const url = ('/ocupacion').trim();
+      statusEl.textContent = 'Status: fetching...';
+      try{
+        const res = await fetch(url, {cache:'no-store'});
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        lastJsonEl.textContent = JSON.stringify(data);
+
+        const flat = flatten(data);
+        const now = Date.now(); if (!startTs) startTs = now;
+        const elapsed = (now - startTs)/1000;
+
+        // for each key in flat, create UI if needed and append
+        for (const path in flat){
+          const v = flat[path];
+          if (typeof v === 'number' && isFinite(v)){
+            const s = ensureNumericMetric(path);
+            s.times.push(elapsed);
+            s.values.push(v);
+          } else {
+            const obj = ensureNonNumeric(path);
+            obj.el.textContent = String(v);
+            obj.value = v;
+          }
+        }
+
+        // Additionally: if a metric existed previously but is missing in this fetch, we do NOT append a point. This keeps each series' times aligned to when it had a sample.
+
+        renderAll();
+        statusEl.textContent = 'Status: OK — last fetch ' + new Date().toLocaleTimeString();
+      } catch(err){
+        console.error(err);
+        lastJsonEl.textContent = '(fetch error) ' + err.message;
+        statusEl.textContent = 'Status: error';
+      }
+    }
+
+    function startPolling(){ fetchAndAppend(); pollTimer = setInterval(fetchAndAppend, POLL_INTERVAL_MS); }
+    function stopPolling(){ if (pollTimer){ clearInterval(pollTimer); pollTimer = null; } }
+
+
+    // start
+    startPolling();
+
+  </script>
+</body>
+</html>
